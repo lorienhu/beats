@@ -35,8 +35,16 @@ import (
 	"github.com/elastic/beats/v7/pkg/logp"
 )
 
-// Exit codes: 0 pass, 1 benchmark failed, 2 harness or usage error.
+// exitHarness is the exit code of a usage or setup error, as for
+// bench.OutcomeHarnessError.
 const exitHarness = 2
+
+const usageText = `usage:
+  filestream-bench run --filebeat PATH [--files N] [--memory-max M] [flags]   run filebeat and write results
+  filestream-bench report [--expect N] DIR|FILE...                            Markdown tables of results
+  filestream-bench compare BASE HEAD                                          Markdown table of HEAD against BASE
+
+Each takes -h for its flags.`
 
 func main() {
 	if len(os.Args) < 2 {
@@ -45,13 +53,17 @@ func main() {
 	switch os.Args[1] {
 	case "run":
 		os.Exit(runCmd(os.Args[2:]))
+	case "report":
+		os.Exit(reportCmd(os.Args[2:]))
+	case "compare":
+		os.Exit(compareCmd(os.Args[2:]))
 	default:
 		usage()
 	}
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: filestream-bench run [flags]   (run -h for flags)")
+	fmt.Fprintln(os.Stderr, usageText)
 	os.Exit(exitHarness)
 }
 
@@ -70,12 +82,37 @@ func runCmd(args []string) int {
 	out := fs.String("out", filepath.Join("build", "filestreambench"), "results directory; each run writes a subdirectory")
 	keepHome := fs.Bool("keep-home", false, "keep filebeat's registry, logs and sink after the run")
 	coldCache := fs.Bool("cold-cache", true, "evict the corpus from the page cache before each run")
+	noStats := fs.Bool("no-stats", false, "do not read filebeat's /stats, to measure what reading it costs")
+	profileEvery := fs.Duration("profile-every", 0, "take CPU, mutex and block profiles and a goroutine dump at this interval; slows filebeat")
 	allowUnconfined := fs.Bool("allow-unconfined", false, "run without limits when no cgroup can be delegated; results are informational")
+	goal := fs.Bool("goal", false, "the limits are a goal not met yet: report a failure as a warning")
 	_ = fs.Parse(args)
 
 	log, err := logp.NewDevelopmentLogger("filestreambench")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "create logger:", err)
+		return exitHarness
+	}
+	cfg := bench.RunConfig{
+		CPUs: *cpus, GOMEMLIMIT: *gomemlimit, TimeLimit: bench.Duration(*timeLimit), Hold: bench.Duration(*hold),
+		WarmCache: !*coldCache, NoStats: *noStats, Goal: *goal, ProfileEvery: bench.Duration(*profileEvery),
+	}
+	cfg.Files, err = bench.ParseCount(*files)
+	if err == nil && *memoryMax != "" {
+		cfg.MemoryMax, err = bench.ParseSize(*memoryMax)
+	}
+	if err == nil && *filebeat == "" {
+		err = errors.New("--filebeat is required")
+	}
+	if err == nil && *gomemlimit != bench.GOMEMLIMITOff && *gomemlimit != bench.GOMEMLIMITCap {
+		// Checked before the run, whose output dir is named after it.
+		_, err = bench.ParseSize(*gomemlimit)
+	}
+	if err == nil && *reps < 1 {
+		err = fmt.Errorf("--reps must be at least 1, got %d", *reps)
+	}
+	if err != nil {
+		log.Errorw("Invalid flags", "error", err)
 		return exitHarness
 	}
 	if err := bench.EnterScope(); err != nil {
@@ -84,21 +121,6 @@ func runCmd(args []string) int {
 			return exitHarness
 		}
 		log.Warnw("Cannot confine filebeat", "error", err)
-	}
-	cfg := bench.RunConfig{CPUs: *cpus, GOMEMLIMIT: *gomemlimit, TimeLimit: bench.Duration(*timeLimit), Hold: bench.Duration(*hold)}
-	cfg.Files, err = bench.ParseCount(*files)
-	if err == nil && *memoryMax != "" {
-		cfg.MemoryMax, err = bench.ParseSize(*memoryMax)
-	}
-	if err == nil && *filebeat == "" {
-		err = errors.New("--filebeat is required")
-	}
-	if err == nil && *reps < 1 {
-		err = fmt.Errorf("--reps must be at least 1, got %d", *reps)
-	}
-	if err != nil {
-		log.Errorw("Invalid flags", "error", err)
-		return exitHarness
 	}
 	runner, err := bench.NewRunner(log, *allowUnconfined)
 	if err != nil {
@@ -112,13 +134,12 @@ func runCmd(args []string) int {
 	for rep := 1; rep <= *reps; rep++ {
 		cfg.Repetition = rep
 		res := runner.Run(ctx, bench.RunOptions{
-			Config:    cfg,
-			Filebeat:  *filebeat,
-			WorkDir:   *workDir,
-			SinkDir:   *sinkDir,
-			OutDir:    filepath.Join(*out, cfg.ID()),
-			KeepHome:  *keepHome,
-			ColdCache: *coldCache,
+			Config:   cfg,
+			Filebeat: *filebeat,
+			WorkDir:  *workDir,
+			SinkDir:  *sinkDir,
+			OutDir:   filepath.Join(*out, cfg.ID()),
+			KeepHome: *keepHome,
 		})
 		fmt.Fprintf(os.Stdout, "%s\t%s\tT=%.1fs\tworking_set_peak=%s\tanon_peak=%s\t%s\n", cfg.ID(), res.Reason, res.DeliverySeconds,
 			bench.HumanSize(res.Memory.PeakWorkingSetBytes), bench.HumanSize(res.Memory.PeakAnonBytes), res.Delivery)
@@ -136,4 +157,49 @@ func defaultWorkDir() string {
 		return filepath.Join(os.TempDir(), "filestreambench")
 	}
 	return "/var/tmp/filestreambench"
+}
+
+func reportCmd(args []string) int {
+	fs := flag.NewFlagSet("report", flag.ExitOnError)
+	expect := fs.Int("expect", 0, "runs expected; fewer results are reported as an error")
+	styleFile := fs.String("style-file", "", "also write the Buildkite annotation style here: success, warning (only goals missed) or error")
+	_ = fs.Parse(args)
+	if fs.NArg() == 0 {
+		usage()
+	}
+	results, err := bench.LoadResults(fs.Args()...)
+	if err == nil {
+		err = bench.WriteReport(os.Stdout, results, *expect)
+	}
+	if err == nil && *styleFile != "" {
+		err = os.WriteFile(*styleFile, []byte(bench.ReportStyle(results, *expect)), 0o644)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "report:", err)
+		return exitHarness
+	}
+	return 0
+}
+
+func compareCmd(args []string) int {
+	fs := flag.NewFlagSet("compare", flag.ExitOnError)
+	_ = fs.Parse(args)
+	if fs.NArg() != 2 {
+		usage()
+	}
+	base, err := bench.LoadResults(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "compare: base:", err)
+		return exitHarness
+	}
+	head, err := bench.LoadResults(fs.Arg(1))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "compare: head:", err)
+		return exitHarness
+	}
+	if err := bench.WriteComparison(os.Stdout, base, head); err != nil {
+		fmt.Fprintln(os.Stderr, "compare:", err)
+		return exitHarness
+	}
+	return 0
 }
